@@ -2,10 +2,13 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
-using System.Windows.Input;
+using System.Windows.Automation;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -86,7 +89,14 @@ internal static class UiBenchmark
         }
     }
 
-    public static void Run(string archivePath, string previewPath, string? password = null)
+    public static void Run(string archivePath, string previewPath) =>
+        RunApplication(() => RunWindow(archivePath, previewPath));
+
+    public static void RunPasswords(string firstArchive, string sharedArchive, string legacyArchive,
+        string newPassword, string legacyPassword) =>
+        RunApplication(() => CheckPasswords(firstArchive, sharedArchive, legacyArchive, newPassword, legacyPassword));
+
+    private static void RunApplication(Func<Task> benchmark)
     {
         var app = new Application();
         app.Resources.MergedDictionaries.Add(new ResourceDictionary
@@ -94,38 +104,52 @@ internal static class UiBenchmark
             Source = new Uri("/FlowViewer;component/Theme.xaml", UriKind.Relative)
         });
         app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
-        var window = new MainWindow { Left = -12000, Top = -12000, ShowInTaskbar = false, ShowActivated = false,
-            WindowStartupLocation = WindowStartupLocation.Manual };
-        app.MainWindow = window;
-        window.Show();
         Exception? failure = null;
-        _ = window.Dispatcher.InvokeAsync(async () =>
+        _ = app.Dispatcher.InvokeAsync(async () =>
         {
-            try
-            {
-                if (password is null)
-                    await RunWindow(window, archivePath, previewPath);
-                else
-                    await CheckPassword(window, archivePath, password);
-            }
+            try { await benchmark(); }
             catch (Exception error)
             {
                 failure = error;
                 Console.Error.WriteLine(error);
             }
-            finally
-            {
-                window.Closed += (_, _) => app.Shutdown();
-                window.Close();
-            }
+            finally { app.Shutdown(); }
         });
         app.Run();
         if (failure is not null)
             throw new InvalidOperationException("WPF benchmark failed.", failure);
     }
 
-    private static async Task CheckPassword(MainWindow window, string path, string password)
+    private static MainWindow StartViewer(string file)
     {
+        var window = new MainWindow(file) { Left = -12000, Top = -12000, ShowInTaskbar = false, ShowActivated = false,
+            WindowStartupLocation = WindowStartupLocation.Manual };
+        window.Show();
+        return window;
+    }
+
+    private static Task CloseViewer(Window window)
+    {
+        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        window.Closed += (_, _) => closed.TrySetResult();
+        window.Close();
+        return closed.Task;
+    }
+
+    private static async Task CheckPasswords(string firstArchive, string sharedArchive, string legacyArchive,
+        string newPassword, string legacyPassword)
+    {
+        string storage = Environment.GetEnvironmentVariable("FLOWVIEWER_DATA")
+            ?? throw new InvalidOperationException("Use an isolated FLOWVIEWER_DATA directory for the test.");
+        if (Directory.Exists(storage))
+            throw new InvalidOperationException("Use a fresh FLOWVIEWER_DATA directory for the password test.");
+        string reading = Path.Combine(storage, "reading");
+        Directory.CreateDirectory(reading);
+        string oldRecord = Path.Combine(reading, "legacy-history.json");
+        string protectedLegacy = Convert.ToBase64String(ProtectedData.Protect(
+            Encoding.UTF8.GetBytes(legacyPassword), null, DataProtectionScope.CurrentUser));
+        File.WriteAllText(oldRecord, JsonSerializer.Serialize(new { Index = 3, Fraction = 0.2, ProtectedPassword = protectedLegacy }));
+
         int prompts = 0;
         var handled = new HashSet<PasswordDialog>();
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(70) };
@@ -135,122 +159,118 @@ internal static class UiBenchmark
             {
                 if (!handled.Add(dialog))
                     continue;
-                ((PasswordBox)dialog.FindName("Password")).Password = prompts++ == 0 ? "incorrect-test-password" : password;
-                FindAccept(dialog).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                var contents = (StackPanel)dialog.Content;
+                int attempt = prompts++;
+                if (attempt >= 2)
+                {
+                    dialog.DialogResult = false;
+                    continue;
+                }
+                contents.Children.OfType<PasswordBox>().Single().Password = attempt == 0 ? "incorrect-test-password" : newPassword;
+                var accept = contents.Children.OfType<StackPanel>().Single().Children.OfType<Button>().Single(button => button.IsDefault);
+                accept.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             }
         };
         timer.Start();
         try
         {
-            await window.OpenArchiveAsync(path).WaitAsync(TimeSpan.FromSeconds(20));
-            Require(prompts == 2 && window.Title.Contains(Path.GetFileName(path)), "Password retry did not open the archive.");
-            var status = (TextBlock)window.FindName("LoadingStatus");
-            await WaitForIdle(status);
-            ApplicationCommands.Close.Execute(null, window);
-            await window.OpenArchiveAsync(path).WaitAsync(TimeSpan.FromSeconds(20));
-            Require(prompts == 2 && window.Title.Contains(Path.GetFileName(path)), "Stored password was not reused.");
-            string storage = Environment.GetEnvironmentVariable("FLOWVIEWER_DATA")!;
-            string state = File.ReadAllText(Directory.EnumerateFiles(Path.Combine(storage, "reading"), "*.json").Single());
-            Require(state.Contains("ProtectedPassword") && !state.Contains(password), "Password is visible in the saved state.");
-            Console.WriteLine("Encrypted archive UI: rejected a wrong password, accepted retry, and reused a DPAPI-protected password.");
+            foreach (var (file, expectedPrompts) in new[] { (firstArchive, 2), (sharedArchive, 2), (legacyArchive, 2) })
+            {
+                var window = StartViewer(file);
+                try
+                {
+                    await window.StartupCompletion.WaitAsync(TimeSpan.FromSeconds(20));
+                    Require(prompts == expectedPrompts && window.Title.Contains(Path.GetFileName(file)), $"Unexpected password result for {file}.");
+                    var viewport = (VirtualizedImageViewport)window.FindName("Viewport");
+                    await WaitForIdle(viewport);
+                    Require(Status(viewport) == "就绪", $"Images failed to load for {file}.");
+                }
+                finally { await CloseViewer(window); }
+            }
+
+            byte[] bytes = ProtectedData.Unprotect(File.ReadAllBytes(Path.Combine(storage, "passwords.dat")), null,
+                DataProtectionScope.CurrentUser);
+            var saved = JsonSerializer.Deserialize<string[]>(bytes);
+            Require(saved?.SequenceEqual([legacyPassword, newPassword]) == true, "Vault did not deduplicate credentials or promote successful ones.");
+            foreach (string file in Directory.EnumerateFiles(reading, "*.json"))
+                Require(!File.ReadAllText(file).Contains("ProtectedPassword"), "A reading position still contains a password.");
+            using var migrated = JsonDocument.Parse(File.ReadAllText(oldRecord));
+            Require(migrated.RootElement.GetProperty("Index").GetInt32() == 3 &&
+                migrated.RootElement.GetProperty("Fraction").GetDouble() == 0.2, "Migration changed the legacy reading position.");
+            Console.WriteLine("Password UI: retried invalid input, reused a password across RAR and ZIP, and migrated a second password without changing reading progress.");
         }
         finally { timer.Stop(); }
     }
 
-    private static Button FindAccept(PasswordDialog dialog)
+    private static async Task RunWindow(string file, string preview)
     {
-        var contents = (StackPanel)dialog.Content;
-        return contents.Children.OfType<StackPanel>().Single().Children.OfType<Button>().Single(button => button.IsDefault);
-    }
-
-    private static async Task RunWindow(MainWindow window, string file, string preview)
-    {
-        var viewport = (VirtualizedImageViewport)window.FindName("Viewport");
-        var status = (TextBlock)window.FindName("LoadingStatus");
-        var position = (TextBlock)window.FindName("PositionStatus");
-        var progress = (ProgressBar)window.FindName("OpenProgress");
-        var message = (TextBlock)window.FindName("MessageText");
-        var scrollBar = viewport.Children.OfType<ScrollBar>().Single();
-        var process = Process.GetCurrentProcess();
-        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-        Capture(window, Path.ChangeExtension(preview, ".empty.png"));
-
-        // Placeholder-only drag verifies virtualization independently of archive and codec activity.
-        var layout = new LayoutModel(50_000, 1, 16);
         var random = new Random(232);
-        for (int i = 0; i < layout.Count; i++)
-            layout.SetSize(i, new ImageSize(480, random.Next(100, 1000)));
-        viewport.SetContent(layout, _ => default);
-        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-        scrollBar.RaiseEvent(new DragStartedEventArgs(0, 0) { RoutedEvent = Thumb.DragStartedEvent });
-        var times = new double[300];
-        for (int i = 0; i < times.Length; i++)
-        {
-            long start = Stopwatch.GetTimestamp();
-            scrollBar.Value = scrollBar.Maximum * random.NextDouble();
-            var expected = layout.FindIndexAt(scrollBar.Value);
-            Require(Math.Abs(viewport.Range.First - expected) <= 1 && viewport.Range.Fast, "Scrollbar position drifted.");
-            await Dispatcher.Yield(DispatcherPriority.Render);
-            times[i] = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-        }
-        scrollBar.RaiseEvent(new DragCompletedEventArgs(0, 0, false) { RoutedEvent = Thumb.DragCompletedEvent });
-        await Task.Delay(220);
-        Require(!viewport.Range.Fast, "Fast-scroll state did not settle.");
-        int anchor = viewport.ReadingPosition.Index;
-        viewport.ApplySizes([(0, new ImageSize(300, 1800))]);
-        Require(viewport.ReadingPosition.Index == anchor, "Size update changed the scroll anchor.");
-        Array.Sort(times);
-        Console.WriteLine($"50,000 placeholder items: {times.Length} drag positions, median {times[150]:F2} ms, p95 {times[284]:F2} ms.");
+        await CheckPlaceholderScroll(random);
 
+        using var process = Process.GetCurrentProcess();
         process.Refresh();
         long baseline = process.WorkingSet64;
         long started = Stopwatch.GetTimestamp();
-        Task open = window.OpenArchiveAsync(file);
-        Require(progress.Visibility == Visibility.Visible, "Catalog progress is missing.");
-        await open;
-        Console.WriteLine($"Open through UI: {Path.GetFileName(file)}, {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F1} ms, {position.Text}.");
-        Require(viewport.Range.First >= 0 && File.Exists(file) && window.Title.Contains(Path.GetFileName(file)),
-            $"Archive did not open: {message.Text}");
-
-        int total = int.Parse(position.Text.Split('/')[1].Trim(), System.Globalization.NumberStyles.AllowThousands);
-        started = Stopwatch.GetTimestamp();
-        await WaitForIdle(status);
-        Console.WriteLine($"First viewport ready after catalog: {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F1} ms.");
-        Capture(window, preview);
-
-        int steps = total > 1000 ? 100 : total;
-        int pause = total > 1000 ? 30 : 75;
-        var cache = (TextBlock)window.FindName("CacheStatus");
-        long visitedPeak = baseline;
-        for (int i = 0; i < steps; i++)
+        var window = StartViewer(file);
+        int bookmarksIndex;
+        try
         {
-            int index = total > 1000 ? random.Next(total) : i;
-            viewport.JumpTo(index);
-            await Task.Delay(pause);
-            process.Refresh();
-            visitedPeak = Math.Max(visitedPeak, process.WorkingSet64);
+            await window.StartupCompletion;
+            var viewport = (VirtualizedImageViewport)window.FindName("Viewport");
+            var notice = (TextBlock)window.FindName("NoticeText");
+            Console.WriteLine($"Open through UI: {window.Title}, {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F1} ms.");
+            Require(viewport.Range.First >= 0 && window.Title.Contains(Path.GetFileName(file)), $"Archive did not open: {notice.Text}");
+
+            int total = int.Parse(window.Title.Split('/')[^1].Trim(), System.Globalization.NumberStyles.AllowThousands);
+            started = Stopwatch.GetTimestamp();
+            await WaitForIdle(viewport);
+            Console.WriteLine($"First viewport ready after catalog: {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F1} ms.");
+            var content = (FrameworkElement)window.Content;
+            Require(viewport.RenderSize == content.RenderSize && ((FrameworkElement)viewport.Children[0]).RenderSize == content.RenderSize,
+                "The reading surface does not fill the client area.");
+            Require(Math.Abs(viewport.Range.PixelWidth - content.ActualWidth * VisualTreeHelper.GetDpi(viewport).DpiScaleX) <= 1,
+                "The image width leaves a gutter in the client area.");
+            Require(window.InputBindings.Count == 0 && !window.AllowDrop && window.FindName("FileButton") is null,
+                "An archive replacement entry point is still present.");
+            Capture(window, preview);
+
+            int steps = total > 1000 ? 100 : total;
+            int pause = total > 1000 ? 30 : 75;
+            long visitedPeak = baseline;
+            for (int i = 0; i < steps; i++)
+            {
+                viewport.JumpTo(total > 1000 ? random.Next(total) : i);
+                await Task.Delay(pause);
+                process.Refresh();
+                visitedPeak = Math.Max(visitedPeak, process.WorkingSet64);
+            }
+            viewport.JumpTo(total / 2 - 1);
+            await WaitForIdle(viewport);
+            Require(Status(viewport).Contains("读取失败"), "An invalid picture did not show a failed state.");
+            viewport.JumpTo(Math.Max(1, total / 5));
+            await WaitForIdle(viewport);
+            bookmarksIndex = viewport.ReadingPosition.Index;
+            Console.WriteLine($"Browsing: {steps} positions, sampled WS peak {MiB(visitedPeak):F1} MiB.");
         }
-        viewport.JumpTo(total / 2 - 1);
-        await WaitForIdle(status);
-        Require(status.Text.Contains("读取失败"), "An invalid picture did not show a failed state.");
-        viewport.JumpTo(Math.Max(1, total / 5));
-        await WaitForIdle(status);
-        int bookmarksIndex = viewport.ReadingPosition.Index;
-        Console.WriteLine($"Browsing: {steps} positions, {cache.Text}, sampled WS peak {MiB(visitedPeak):F1} MiB.");
-        ApplicationCommands.Close.Execute(null, window);
+        finally { await CloseViewer(window); }
+
         await Task.Delay(600);
         Collect();
         process.Refresh();
         Console.WriteLine($"WS baseline {MiB(baseline):F1} MiB, after close and diagnostic GC {MiB(process.WorkingSet64):F1} MiB.");
-
         for (int cycle = 0; cycle < 3; cycle++)
         {
             started = Stopwatch.GetTimestamp();
-            await window.OpenArchiveAsync(file);
-            Require(viewport.ReadingPosition.Index == bookmarksIndex, "Bookmark was not restored.");
-            await WaitForIdle(status);
-            Console.WriteLine($"Reopen #{cycle + 1}, ready {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F1} ms.");
-            ApplicationCommands.Close.Execute(null, window);
+            window = StartViewer(file);
+            try
+            {
+                await window.StartupCompletion;
+                var viewport = (VirtualizedImageViewport)window.FindName("Viewport");
+                Require(viewport.ReadingPosition.Index == bookmarksIndex, "Bookmark was not restored.");
+                await WaitForIdle(viewport);
+                Console.WriteLine($"Reopen #{cycle + 1}, ready {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F1} ms.");
+            }
+            finally { await CloseViewer(window); }
             await Task.Delay(350);
         }
         Collect();
@@ -258,17 +278,58 @@ internal static class UiBenchmark
         Console.WriteLine($"WS after three more open/close cycles and diagnostic GC {MiB(process.WorkingSet64):F1} MiB.");
     }
 
-    private static async Task WaitForIdle(TextBlock status)
+    private static async Task CheckPlaceholderScroll(Random random)
+    {
+        var viewport = new VirtualizedImageViewport();
+        var window = new Window
+        {
+            Content = viewport, Width = 650, Height = 950, Left = -12000, Top = -12000, ShowInTaskbar = false,
+            ShowActivated = false, WindowStartupLocation = WindowStartupLocation.Manual
+        };
+        window.Show();
+        try
+        {
+            var scrollBar = viewport.Children.OfType<ScrollBar>().Single();
+            var layout = new LayoutModel(50_000, 1, 0);
+            for (int i = 0; i < layout.Count; i++)
+                layout.SetSize(i, new ImageSize(480, random.Next(100, 1000)));
+            viewport.SetContent(layout, _ => default);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            scrollBar.RaiseEvent(new DragStartedEventArgs(0, 0) { RoutedEvent = Thumb.DragStartedEvent });
+            var times = new double[300];
+            for (int i = 0; i < times.Length; i++)
+            {
+                long start = Stopwatch.GetTimestamp();
+                scrollBar.Value = scrollBar.Maximum * random.NextDouble();
+                var expected = layout.FindIndexAt(scrollBar.Value);
+                Require(Math.Abs(viewport.Range.First - expected) <= 1 && viewport.Range.Fast, "Scrollbar position drifted.");
+                await Dispatcher.Yield(DispatcherPriority.Render);
+                times[i] = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            }
+            scrollBar.RaiseEvent(new DragCompletedEventArgs(0, 0, false) { RoutedEvent = Thumb.DragCompletedEvent });
+            await Task.Delay(220);
+            Require(!viewport.Range.Fast, "Fast-scroll state did not settle.");
+            int anchor = viewport.ReadingPosition.Index;
+            viewport.ApplySizes([(0, new ImageSize(300, 1800))]);
+            Require(viewport.ReadingPosition.Index == anchor, "Size update changed the scroll anchor.");
+            Array.Sort(times);
+            Console.WriteLine($"50,000 placeholder items: {times.Length} drag positions, median {times[150]:F2} ms, p95 {times[284]:F2} ms.");
+        }
+        finally { window.Close(); }
+    }
+
+    private static string Status(VirtualizedImageViewport viewport) => AutomationProperties.GetHelpText(viewport);
+
+    private static async Task WaitForIdle(VirtualizedImageViewport viewport)
     {
         long start = Stopwatch.GetTimestamp();
-        while (status.Text.Contains("正在加载"))
+        while (Status(viewport).Contains("正在加载"))
         {
             if (Stopwatch.GetElapsedTime(start).TotalSeconds > 20)
                 throw new TimeoutException("The current viewport did not finish loading.");
             await Task.Delay(25);
         }
     }
-
     private static void Collect()
     {
         GC.Collect();
@@ -345,3 +406,4 @@ internal static class UiBenchmark
             nint output, uint outputSize, out uint transferred, nint overlapped);
     }
 }
+

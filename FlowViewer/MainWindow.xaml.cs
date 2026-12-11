@@ -3,14 +3,13 @@ using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Controls.Primitives;
+using System.Windows.Automation;
 using System.Windows.Input;
 using System.Windows.Interop;
+using System.Windows.Threading;
 using FlowViewer.Core.Archive;
 using FlowViewer.Core.Caching;
 using FlowViewer.Core.Layout;
-using Microsoft.Win32;
 
 namespace FlowViewer;
 
@@ -18,162 +17,127 @@ public partial class MainWindow : Window
 {
     private readonly LocalState _state = new();
     private readonly SevenZipArchiveReaderFactory _factory = new();
-    private readonly List<Task> _retiring = [];
+    private readonly CancellationTokenSource _startupStop = new();
+    private readonly TaskCompletionSource _startupComplete = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly string _startupPath;
     private ViewerSession? _session;
-    private CancellationTokenSource? _opening;
-    private string? _currentPassword;
-    private ZipNameEncoding _currentEncoding;
+    private string? _archiveName;
+    private bool _startupStarted;
     private bool _closing;
     private bool _readyToClose;
 
-    public MainWindow()
+    public MainWindow(string startupPath)
     {
+        _startupPath = startupPath;
         InitializeComponent();
+        NoticeText.Text = Path.GetFileName(startupPath);
+        Loaded += LoadStartupArchive;
         Viewport.ViewportChanged += range => _session?.Update(range);
     }
 
-    public async Task OpenArchiveAsync(string path, ZipNameEncoding encoding = ZipNameEncoding.Automatic)
+    public Task StartupCompletion => _startupComplete.Task;
+
+    private async void LoadStartupArchive(object sender, RoutedEventArgs e)
     {
-        if (_closing)
-            return;
-        _opening?.Cancel();
-        using var request = new CancellationTokenSource();
-        _opening = request;
-        var token = request.Token;
-        MessageBanner.Visibility = Visibility.Collapsed;
-        OpenProgress.Visibility = Visibility.Visible;
-        LoadingStatus.Text = "正在读取压缩包目录…";
+        Loaded -= LoadStartupArchive;
+        _startupStarted = true;
+        var token = _startupStop.Token;
         try
         {
             var (identity, saved, cachedSizes) = await Task.Run(() =>
             {
-                var identity = ArchiveIdentity.FromPath(path);
+                var identity = ArchiveIdentity.FromPath(_startupPath);
                 return (identity, _state.Read(identity), _state.Indexes.Read(identity));
             }, token);
-            string? password = _session?.Identity == identity ? _currentPassword : _state.GetPassword(saved);
-            bool triedPassword = password is not null;
-            ArchiveEntry[] entries;
-            while (true)
-            {
-                try
-                {
-                    entries = await Task.Run(() =>
-                    {
-                        using var reader = _factory.Open(identity.Path, password, encoding, token);
-                        return reader.Entries.ToArray();
-                    }, token);
-                    break;
-                }
-                catch (ArchivePasswordException error)
-                {
-                    token.ThrowIfCancellationRequested();
-                    password = AskPassword(Path.GetFileName(path), triedPassword ? error.Message : "此压缩包需要密码。");
-                    if (password is null)
-                        return;
-                    triedPassword = true;
-                }
-            }
+            var selection = await ReadArchive(identity, token);
             token.ThrowIfCancellationRequested();
-            ScrollAnchor? position = _session?.Identity == identity ? Viewport.ReadingPosition :
-                saved is not null && saved.Index >= 0 && saved.Index < entries.Length &&
+            if (selection is null)
+            {
+                ShowNotice("已取消打开", "关闭窗口后可重新选择压缩包。");
+                return;
+            }
+            var (entries, password) = selection.Value;
+            ScrollAnchor? position = saved is not null && saved.Index >= 0 && saved.Index < entries.Length &&
                 double.IsFinite(saved.Fraction) && saved.Fraction is >= 0 and <= 1
                     ? new ScrollAnchor(saved.Index, 0, saved.Fraction) : null;
 
-            RetireSession();
+            _archiveName = Path.GetFileName(identity.Path);
             _session = new ViewerSession(identity, entries, password, cachedSizes, Viewport, _state.Indexes,
                 _factory, RefreshStatus, _state.Log);
-            _currentPassword = password;
-            _currentEncoding = encoding;
-            UpdateEncodingMenu();
-            ArchiveTitle.Text = Path.GetFileName(identity.Path);
-            ArchiveTitle.ToolTip = identity.Path;
-            Title = $"{ArchiveTitle.Text} · FlowViewer";
-            PageNumber.Clear();
-            PageNumber.IsEnabled = JumpButton.IsEnabled = entries.Length > 0;
-            NavigationTools.Visibility = entries.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
-            EmptyState.Visibility = entries.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
-            EmptyHeading.Text = "压缩包中没有图片";
-            EmptyDescription.Text = "支持 JPG、PNG、WebP、BMP 和 GIF。";
+            if (entries.Length == 0)
+                ShowNotice("压缩包中没有图片", "支持 JPG、PNG、WebP、BMP 和 GIF。");
+            else
+                ArchiveNotice.Visibility = Visibility.Collapsed;
             Viewport.SetContent(_session.Layout, _session.GetImage, position);
             Viewport.Focus();
-            _state.Save(identity, Viewport.ReadingPosition, password);
+            RefreshStatus();
+            _state.SaveReadingPosition(identity, Viewport.ReadingPosition);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception error)
         {
-            if (!token.IsCancellationRequested)
+            _state.Log("压缩包打开失败", error);
+            ShowNotice("无法打开压缩包", error switch
             {
-                _state.Log("压缩包打开失败", error);
-                ShowMessage(error switch
-                {
-                    ArchiveReadException => error.Message,
-                    FileNotFoundException or DirectoryNotFoundException => "找不到此文件，请确认路径是否正确。",
-                    UnauthorizedAccessException => "没有权限读取此文件。",
-                    DllNotFoundException or BadImageFormatException => "无法加载 7z.dll，请检查发布目录中的原生库。",
-                    IOException => "无法读取此文件，请确认文件未被其他程序独占。",
-                    _ => "打开压缩包失败。详细信息已写入日志。"
-                });
-            }
+                ArchiveReadException => error.Message,
+                FileNotFoundException or DirectoryNotFoundException => "找不到此文件，请确认路径是否正确。",
+                UnauthorizedAccessException => "没有权限读取此文件。",
+                DllNotFoundException or BadImageFormatException => "无法加载 7z.dll，请检查发布目录中的原生库。",
+                IOException => "无法读取此文件，请确认文件未被其他程序独占。",
+                _ => "详细信息已写入日志。"
+            });
         }
         finally
         {
-            if (ReferenceEquals(_opening, request))
-            {
-                _opening = null;
-                OpenProgress.Visibility = Visibility.Collapsed;
-                RefreshStatus();
-                UpdateEncodingMenu();
-            }
+            OpenProgress.Visibility = Visibility.Collapsed;
+            _startupComplete.TrySetResult();
         }
     }
 
-    private string? AskPassword(string archiveName, string message)
+    private async Task<(ArchiveEntry[] Entries, string? Password)?> ReadArchive(ArchiveIdentity identity,
+        CancellationToken token)
     {
-        var dialog = new PasswordDialog(archiveName, message) { Owner = this };
-        return dialog.ShowDialog() == true ? dialog.EnteredPassword : null;
-    }
+        try { return (await ReadCatalog(null), null); }
+        catch (ArchivePasswordException) { }
 
-    private async void OpenExecuted(object sender, ExecutedRoutedEventArgs e)
-    {
-        var dialog = new OpenFileDialog
+        string[] knownPasswords = await Task.Run(_state.ReadPasswords, token);
+        foreach (string candidate in knownPasswords)
         {
-            Filter = "压缩包 (*.zip;*.rar)|*.zip;*.rar|所有文件 (*.*)|*.*",
-            CheckFileExists = true,
-            Multiselect = false
-        };
-        if (dialog.ShowDialog(this) == true)
-            await OpenArchiveAsync(dialog.FileName);
-    }
+            try
+            {
+                ArchiveEntry[] entries = await ReadCatalog(candidate);
+                await Task.Run(() => _state.RememberPassword(candidate), token);
+                return (entries, candidate);
+            }
+            catch (ArchiveReadException error) when (error is ArchivePasswordException or CorruptArchiveException)
+            {
+                // Legacy encryption can report failed verification as damaged data.
+            }
+        }
 
-    private void CloseExecuted(object sender, ExecutedRoutedEventArgs e)
-    {
-        _opening?.Cancel();
-        RetireSession();
-        Viewport.SetContent(null, null);
-        Title = "FlowViewer";
-        ArchiveTitle.Text = "";
-        ArchiveTitle.ToolTip = null;
-        PageNumber.Clear();
-        PageNumber.IsEnabled = JumpButton.IsEnabled = false;
-        NavigationTools.Visibility = Visibility.Collapsed;
-        EmptyHeading.Text = "打开图片压缩包";
-        EmptyDescription.Text = "将 ZIP 或 RAR 拖到窗口，或选择一个文件。";
-        EmptyState.Visibility = Visibility.Visible;
-        MessageBanner.Visibility = Visibility.Collapsed;
-        UpdateEncodingMenu();
-        RefreshStatus();
-    }
+        string message = knownPasswords.Length == 0
+            ? "此压缩包需要密码。" : "已尝试密码库中的密码，请输入这个压缩包的密码。";
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            var dialog = new PasswordDialog(Path.GetFileName(identity.Path), message) { Owner = this };
+            if (dialog.ShowDialog() != true)
+                return null;
+            string password = dialog.EnteredPassword;
+            try
+            {
+                ArchiveEntry[] entries = await ReadCatalog(password);
+                await Task.Run(() => _state.RememberPassword(password), token);
+                return (entries, password);
+            }
+            catch (ArchivePasswordException error) { message = error.Message; }
+        }
 
-    private void RetireSession()
-    {
-        _retiring.RemoveAll(task => task.IsCompletedSuccessfully);
-        if (_session is null)
-            return;
-        _state.Save(_session.Identity, Viewport.ReadingPosition, _currentPassword);
-        _session.Dispose();
-        _retiring.Add(_session.Completion);
-        _session = null;
-        _currentPassword = null;
+        Task<ArchiveEntry[]> ReadCatalog(string? password) => Task.Run(() =>
+        {
+            using var reader = _factory.Open(identity.Path, password, cancellationToken: token);
+            return reader.Entries.ToArray();
+        }, token);
     }
 
     private async void WindowClosing(object? sender, CancelEventArgs e)
@@ -184,75 +148,49 @@ public partial class MainWindow : Window
         if (_closing)
             return;
         _closing = true;
-        _opening?.Cancel();
-        RetireSession();
-        Viewport.SetContent(null, null);
-        try { await Task.WhenAll(_retiring); }
+        _startupStop.Cancel();
+        Loaded -= LoadStartupArchive;
+        try
+        {
+            if (_startupStarted)
+                await StartupCompletion;
+            else
+                _startupComplete.TrySetResult();
+            if (_session is { } session)
+            {
+                _state.SaveReadingPosition(session.Identity, Viewport.ReadingPosition);
+                session.Dispose();
+                _session = null;
+                Viewport.SetContent(null, null);
+                await session.Completion;
+            }
+        }
         catch (Exception error) { _state.Log("后台任务退出失败", error); }
-        // Leave the current Closing event even when there were no workers.
-        await System.Windows.Threading.Dispatcher.Yield();
+        finally { _startupStop.Dispose(); }
+        // Avoid calling Close from within the Closing event's stack.
+        await Dispatcher.Yield();
         _readyToClose = true;
         Close();
     }
 
-    private void WindowDragOver(object sender, DragEventArgs e)
+    protected override void OnPreviewKeyDown(KeyEventArgs e)
     {
-        e.Effects = DropPath(e) is null ? DragDropEffects.None : DragDropEffects.Copy;
-        e.Handled = true;
-    }
-
-    private async void WindowDrop(object sender, DragEventArgs e)
-    {
-        e.Handled = true;
-        if (DropPath(e) is { } path)
-            await OpenArchiveAsync(path);
-    }
-
-    private static string? DropPath(DragEventArgs e)
-    {
-        if (e.Data.GetData(DataFormats.FileDrop) is not string[] paths)
-            return null;
-        return paths.FirstOrDefault(path => Path.GetExtension(path).ToLowerInvariant() is ".zip" or ".rar");
-    }
-
-    private void FileButtonClick(object sender, RoutedEventArgs e)
-    {
-        if (FileButton.ContextMenu is { } menu)
+        if (e.Key == Key.G && Keyboard.Modifiers == ModifierKeys.Control && _session is { Entries.Length: > 0 })
         {
-            menu.PlacementTarget = FileButton;
-            menu.Placement = PlacementMode.Bottom;
-            menu.IsOpen = true;
+            JumpLabel.Text = $"跳转到图片 · 共 {_session.Entries.Length:N0} 张";
+            JumpError.Visibility = Visibility.Collapsed;
+            JumpPanel.Visibility = Visibility.Visible;
+            PageNumber.Text = (Viewport.Range.First + 1).ToString(CultureInfo.CurrentCulture);
+            PageNumber.Focus();
+            PageNumber.SelectAll();
+            e.Handled = true;
         }
-    }
-
-    private async void EncodingClick(object sender, RoutedEventArgs e)
-    {
-        if (_session is not null && sender is MenuItem { Tag: string tag } &&
-            Enum.TryParse(tag, out ZipNameEncoding encoding) && _currentEncoding != encoding)
-            await OpenArchiveAsync(_session.Identity.Path, encoding);
-        UpdateEncodingMenu();
-    }
-
-    private void UpdateEncodingMenu()
-    {
-        EncodingMenu.IsEnabled = _session is { } session &&
-            Path.GetExtension(session.Identity.Path).Equals(".zip", StringComparison.OrdinalIgnoreCase);
-        foreach (MenuItem item in EncodingMenu.Items)
-            item.IsChecked = item.Tag as string == _currentEncoding.ToString();
-    }
-
-    private async void ClearIndexesClick(object sender, RoutedEventArgs e)
-    {
-        try
+        else if (e.Key == Key.Escape && JumpPanel.IsVisible)
         {
-            await Task.Run(_state.Indexes.Clear);
-            ShowMessage("已清理尺寸索引。浏览时会重新生成索引。");
+            HideJumpPanel();
+            e.Handled = true;
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        {
-            _state.Log("无法清理尺寸索引", error);
-            ShowMessage("无法清理尺寸索引。");
-        }
+        base.OnPreviewKeyDown(e);
     }
 
     private void JumpKeyDown(object sender, KeyEventArgs e)
@@ -264,17 +202,6 @@ public partial class MainWindow : Window
         }
     }
 
-    protected override void OnPreviewKeyDown(KeyEventArgs e)
-    {
-        if (e.Key == Key.G && Keyboard.Modifiers == ModifierKeys.Control && PageNumber.IsEnabled)
-        {
-            PageNumber.Focus();
-            PageNumber.SelectAll();
-            e.Handled = true;
-        }
-        base.OnPreviewKeyDown(e);
-    }
-
     private void JumpClick(object sender, RoutedEventArgs e) => Jump();
 
     private void Jump()
@@ -284,43 +211,46 @@ public partial class MainWindow : Window
         if (!int.TryParse(PageNumber.Text, NumberStyles.None, CultureInfo.CurrentCulture, out int index) ||
             index < 1 || index > session.Entries.Length)
         {
-            ShowMessage($"请输入 1 至 {session.Entries.Length:N0} 的图片序号。");
+            JumpError.Text = $"请输入 1 至 {session.Entries.Length:N0} 的图片序号。";
+            JumpError.Visibility = Visibility.Visible;
             PageNumber.Focus();
             PageNumber.SelectAll();
             return;
         }
-        MessageBanner.Visibility = Visibility.Collapsed;
+        HideJumpPanel();
         Viewport.JumpTo(index - 1);
+    }
+
+    private void HideJumpPanel()
+    {
+        JumpPanel.Visibility = Visibility.Collapsed;
+        Viewport.Focus();
     }
 
     private void RefreshStatus()
     {
-        var range = Viewport.Range;
-        PositionStatus.Text = $"{range.First + 1:N0} / {_session?.Entries.Length ?? 0:N0}";
-        CacheStatus.Text = $"图片缓存  {(_session?.CacheBytes ?? 0) / 1048576.0:N0} MiB";
-        if (_opening is not null)
-        {
-            LoadingStatus.Text = "正在读取压缩包目录…";
+        if (_session is not { } session)
             return;
-        }
-        LoadingStatus.Text = _session switch
+        var range = Viewport.Range;
+        Title = session.Entries.Length == 0 ? $"{_archiveName} · FlowViewer" :
+            $"{_archiveName} · {range.First + 1:N0} / {session.Entries.Length:N0}";
+        string status = session switch
         {
-            null => "就绪",
             { Entries.Length: 0 } => "没有可浏览的图片",
-            _ when _session.IsLoading(range) => range.Fast ? "正在加载预览…" : "正在加载图片…",
-            { FailedCount: > 0 } => $"{_session.FailedCount:N0} 张图片读取失败",
-            _ when range.Fast => "滚动预览",
+            _ when session.IsLoading(range) => range.Fast ? "正在加载预览…" : "正在加载图片…",
+            { FailedCount: > 0 } => $"{session.FailedCount:N0} 张图片读取失败",
             _ => "就绪"
         };
+        AutomationProperties.SetHelpText(Viewport, status);
     }
 
-    private void ShowMessage(string message)
+    private void ShowNotice(string title, string message)
     {
-        MessageText.Text = message;
-        MessageBanner.Visibility = Visibility.Visible;
+        NoticeTitle.Text = title;
+        NoticeText.Text = message;
+        ArchiveNotice.Visibility = Visibility.Visible;
+        OpenProgress.Visibility = Visibility.Collapsed;
     }
-
-    private void DismissMessageClick(object sender, RoutedEventArgs e) => MessageBanner.Visibility = Visibility.Collapsed;
 
     private void WindowSourceInitialized(object? sender, EventArgs e) => UseDarkTitleBar(this);
 

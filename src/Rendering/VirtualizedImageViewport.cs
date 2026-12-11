@@ -34,20 +34,18 @@ public sealed class VirtualizedImageViewport : Grid
     {
         Focusable = true;
         ClipToBounds = true;
-        ColumnDefinitions.Add(new ColumnDefinition());
-        ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         _surface = new ImageSurface(this) { ClipToBounds = true };
         _surface.SizeChanged += (_, _) => ResizeContent();
         Children.Add(_surface);
         _scrollBar = new ScrollBar
         {
-            Orientation = Orientation.Vertical, Width = 15, SmallChange = 64,
+            Orientation = Orientation.Vertical, HorizontalAlignment = HorizontalAlignment.Right,
+            Width = 12, SmallChange = 64,
             Focusable = false, Visibility = Visibility.Hidden
         };
         _scrollBar.ValueChanged += ScrollBarChanged;
         _scrollBar.AddHandler(Thumb.DragStartedEvent, new DragStartedEventHandler((_, _) => StartDrag()), true);
         _scrollBar.AddHandler(Thumb.DragCompletedEvent, new DragCompletedEventHandler((_, _) => EndDrag()), true);
-        SetColumn(_scrollBar, 1);
         Children.Add(_scrollBar);
         _settleTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(150) };
         _settleTimer.Tick += (_, _) => Settle();
@@ -114,7 +112,7 @@ public sealed class VirtualizedImageViewport : Grid
 
     public void Redraw() => _surface.InvalidateVisual();
 
-    private double ContentWidth => Math.Max(1, Math.Min(1440, _surface.ActualWidth - 32));
+    private double ContentWidth => Math.Max(1, _surface.ActualWidth);
     private double MaxOffset => Math.Max(0, (_layout?.Extent ?? 0) - _surface.ActualHeight);
 
     protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
@@ -275,11 +273,17 @@ public sealed class VirtualizedImageViewport : Grid
                 var bounds = new Rect(x, y, layout.Width, height);
                 if (tile.Bitmap is { } bitmap)
                 {
-                    double scale = Math.Min(bounds.Width / bitmap.PixelWidth, bounds.Height / bitmap.PixelHeight);
-                    double width = bitmap.PixelWidth * scale;
-                    double imageHeight = bitmap.PixelHeight * scale;
-                    drawing.DrawImage(bitmap, new Rect(x + (bounds.Width - width) / 2,
-                        y + (height - imageHeight) / 2, width, imageHeight));
+                    if (range.Fast)
+                    {
+                        double imageHeight = bounds.Width * bitmap.PixelHeight / bitmap.PixelWidth;
+                        drawing.PushClip(new RectangleGeometry(bounds));
+                        drawing.DrawImage(bitmap, new Rect(x, y + (height - imageHeight) / 2, bounds.Width, imageHeight));
+                        drawing.Pop();
+                    }
+                    else
+                    {
+                        drawing.DrawImage(bitmap, bounds);
+                    }
                 }
                 else
                 {

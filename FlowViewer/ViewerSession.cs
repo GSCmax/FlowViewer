@@ -49,7 +49,7 @@ internal sealed class ViewerSession : IDisposable
         var byIndex = new Dictionary<int, IndexedImageSize>();
         foreach (var item in cachedSizes)
             byIndex[item.EntryIndex] = item;
-        Layout = new LayoutModel(entries.Length, 1, 16);
+        Layout = new LayoutModel(entries.Length, 1, 0);
         for (int i = 0; i < entries.Length; i++)
         {
             var entry = entries[i];
@@ -71,7 +71,6 @@ internal sealed class ViewerSession : IDisposable
     public ArchiveIdentity Identity { get; }
     public ArchiveEntry[] Entries { get; }
     public LayoutModel Layout { get; }
-    public long CacheBytes => _pictures.Bytes;
     public int FailedCount => _failures.Count;
     public Task Completion => Task.WhenAll(_scheduler.Completion, _probe);
 

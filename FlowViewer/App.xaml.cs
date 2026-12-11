@@ -1,16 +1,35 @@
 using System.Windows;
+using Microsoft.Win32;
 
 namespace FlowViewer;
 
 public partial class App : Application
 {
-    protected override async void OnStartup(StartupEventArgs e)
+    protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
-        var window = new MainWindow();
-        MainWindow = window;
-        window.Show();
+        string path;
         if (e.Args.Length > 0)
-            await window.OpenArchiveAsync(e.Args[0]);
+        {
+            path = e.Args[0];
+        }
+        else
+        {
+            var picker = new OpenFileDialog
+            {
+                Title = "选择图片压缩包",
+                Filter = "压缩包 (*.zip;*.rar)|*.zip;*.rar|所有文件 (*.*)|*.*",
+                CheckFileExists = true
+            };
+            if (picker.ShowDialog() != true)
+            {
+                Shutdown();
+                return;
+            }
+            path = picker.FileName;
+        }
+
+        MainWindow = new MainWindow(path);
+        MainWindow.Show();
     }
 }

@@ -37,11 +37,13 @@ static void Run(string[] args)
         UiBenchmark.Run(testArchive, preview);
         return;
     }
-    if (args is ["encrypted-ui", var encryptedArchive])
+    if (args is ["encrypted-ui", var encryptedArchive, var sharedArchive, var legacyArchive])
     {
         string password = Environment.GetEnvironmentVariable("FLOWVIEWER_BENCH_PASSWORD")
             ?? throw new InvalidOperationException("Set FLOWVIEWER_BENCH_PASSWORD for the encrypted fixture.");
-        UiBenchmark.Run(encryptedArchive, "", password);
+        string legacyPassword = Environment.GetEnvironmentVariable("FLOWVIEWER_BENCH_LEGACY_PASSWORD")
+            ?? throw new InvalidOperationException("Set FLOWVIEWER_BENCH_LEGACY_PASSWORD for the legacy fixture.");
+        UiBenchmark.RunPasswords(encryptedArchive, sharedArchive, legacyArchive, password, legacyPassword);
         return;
     }
     if (args is ["webp"] or ["webp", _])
@@ -129,7 +131,7 @@ static void Run(string[] args)
         return;
     }
 
-    Console.WriteLine("Usage: generate <directory> | generate-png <file> | decode <file> | archive <file> | generate-stress <file> <large|memory> | ui <file> <preview.png> | encrypted-ui <file> | webp [fixture.zip]");
+    Console.WriteLine("Usage: generate <directory> | generate-png <file> | decode <file> | archive <file> | generate-stress <file> <large|memory> | ui <file> <preview.png> | encrypted-ui <first> <shared> <legacy> | webp [fixture.zip]");
     Console.WriteLine("Supply the synthetic fixture password with FLOWVIEWER_BENCH_PASSWORD.");
 }
 
