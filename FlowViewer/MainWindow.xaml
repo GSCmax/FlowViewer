@@ -1,0 +1,226 @@
+<Window x:Class="FlowViewer.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:views="clr-namespace:FlowViewer.Rendering;assembly=FlowViewer.Rendering"
+        Style="{StaticResource {x:Type Window}}" Title="FlowViewer" Width="650" Height="950"
+        MinWidth="450" MinHeight="750" WindowStartupLocation="CenterScreen"
+        AllowDrop="True" DragOver="WindowDragOver" Drop="WindowDrop" Closing="WindowClosing"
+        SourceInitialized="WindowSourceInitialized">
+    <Window.Resources>
+        <Style TargetType="ContextMenu">
+            <Setter Property="Background" Value="{StaticResource PanelBrush}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ContextMenu">
+                        <Border Padding="4" CornerRadius="7" Background="{TemplateBinding Background}"
+                                BorderBrush="{StaticResource BorderBrush}" BorderThickness="1">
+                            <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Cycle"/>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style TargetType="Separator">
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Separator">
+                        <Border Height="1" Margin="6,4" Background="{StaticResource BorderBrush}"/>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style TargetType="MenuItem">
+            <Setter Property="Foreground" Value="{StaticResource TextBrush}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="MenuItem">
+                        <Grid>
+                            <Border x:Name="MenuBackground" Padding="8,5" CornerRadius="4">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="18"/>
+                                        <ColumnDefinition Width="*" MinWidth="126"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock x:Name="Tick" Text="✓" Foreground="{StaticResource AccentBrush}" Visibility="Hidden"/>
+                                    <ContentPresenter Grid.Column="1" ContentSource="Header" RecognizesAccessKey="True"/>
+                                    <TextBlock Grid.Column="2" Text="{TemplateBinding InputGestureText}"
+                                               Foreground="{StaticResource MutedBrush}" Margin="8,0,0,0"/>
+                                    <TextBlock x:Name="SubmenuArrow" Grid.Column="2" Text="›" Margin="8,0,0,0" Visibility="Collapsed"/>
+                                </Grid>
+                            </Border>
+                            <Popup x:Name="PART_Popup" Placement="Right" Focusable="False" AllowsTransparency="True"
+                                   IsOpen="{Binding IsSubmenuOpen, RelativeSource={RelativeSource TemplatedParent}}">
+                                <Border Padding="4" CornerRadius="7" Background="{StaticResource PanelBrush}"
+                                        BorderBrush="{StaticResource BorderBrush}" BorderThickness="1">
+                                    <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Cycle"/>
+                                </Border>
+                            </Popup>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsHighlighted" Value="True">
+                                <Setter TargetName="MenuBackground" Property="Background" Value="{StaticResource ControlBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Tick" Property="Visibility" Value="Visible"/>
+                            </Trigger>
+                            <Trigger Property="Role" Value="SubmenuHeader">
+                                <Setter TargetName="SubmenuArrow" Property="Visibility" Value="Visible"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="MenuBackground" Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style TargetType="ScrollBar">
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ScrollBar">
+                        <Grid Background="#101219" Margin="0,5,3,5">
+                            <Track x:Name="PART_Track" IsDirectionReversed="True">
+                                <Track.DecreaseRepeatButton>
+                                    <RepeatButton Command="ScrollBar.PageUpCommand" Focusable="False" Opacity="0"/>
+                                </Track.DecreaseRepeatButton>
+                                <Track.IncreaseRepeatButton>
+                                    <RepeatButton Command="ScrollBar.PageDownCommand" Focusable="False" Opacity="0"/>
+                                </Track.IncreaseRepeatButton>
+                                <Track.Thumb>
+                                    <Thumb MinHeight="28" Cursor="Hand">
+                                        <Thumb.Template>
+                                            <ControlTemplate TargetType="Thumb">
+                                                <Border x:Name="ThumbFill" Margin="2,0" CornerRadius="4" Background="#484960"/>
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True">
+                                                        <Setter TargetName="ThumbFill" Property="Background" Value="#8E7BC3"/>
+                                                    </Trigger>
+                                                    <Trigger Property="IsDragging" Value="True">
+                                                        <Setter TargetName="ThumbFill" Property="Background" Value="{StaticResource AccentBrush}"/>
+                                                    </Trigger>
+                                                </ControlTemplate.Triggers>
+                                            </ControlTemplate>
+                                        </Thumb.Template>
+                                    </Thumb>
+                                </Track.Thumb>
+                            </Track>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+    <Window.CommandBindings>
+        <CommandBinding Command="ApplicationCommands.Open" Executed="OpenExecuted"/>
+        <CommandBinding Command="ApplicationCommands.Close" Executed="CloseExecuted"/>
+    </Window.CommandBindings>
+    <Window.InputBindings>
+        <KeyBinding Command="ApplicationCommands.Open" Key="O" Modifiers="Control"/>
+        <KeyBinding Command="ApplicationCommands.Close" Key="W" Modifiers="Control"/>
+    </Window.InputBindings>
+    <Grid Background="{StaticResource CanvasBrush}">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="39"/>
+        </Grid.RowDefinitions>
+
+        <Border Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrush}"
+                BorderThickness="0,0,0,1">
+            <Grid Margin="20,12,20,12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Border Width="37" Height="37" CornerRadius="9" Background="#27223E">
+                        <Viewbox Width="21" Height="21">
+                            <Path Stroke="{StaticResource AccentBrush}" StrokeThickness="1.6" StrokeLineJoin="Round"
+                                  Data="M 2,5 L 18,5 L 18,12 L 2,12 Z M 2,15 L 18,15 L 18,20 L 2,20 Z M 6,8 L 14,8"/>
+                        </Viewbox>
+                    </Border>
+                    <TextBlock Text="FlowViewer" FontSize="17" FontWeight="SemiBold" Margin="10,0,18,0"
+                               VerticalAlignment="Center"/>
+                    <Button x:Name="FileButton" Style="{StaticResource ToolbarButton}" Click="FileButtonClick"
+                            AutomationProperties.Name="文件菜单" Content="文件 ▾" Height="34">
+                        <Button.ContextMenu>
+                            <ContextMenu>
+                                <MenuItem Header="打开压缩包…" InputGestureText="Ctrl+O" Command="ApplicationCommands.Open"/>
+                                <MenuItem Header="关闭压缩包" InputGestureText="Ctrl+W" Command="ApplicationCommands.Close"/>
+                                <Separator/>
+                                <MenuItem Header="ZIP 文件名编码" x:Name="EncodingMenu" IsEnabled="False">
+                                    <MenuItem Header="自动检测" Tag="Automatic" Click="EncodingClick" IsCheckable="True" IsChecked="True"/>
+                                    <MenuItem Header="简体中文（GBK）" Tag="Gbk" Click="EncodingClick" IsCheckable="True"/>
+                                    <MenuItem Header="UTF-8" Tag="Utf8" Click="EncodingClick" IsCheckable="True"/>
+                                    <MenuItem Header="CP437" Tag="Cp437" Click="EncodingClick" IsCheckable="True"/>
+                                </MenuItem>
+                                <Separator/>
+                                <MenuItem Header="清理尺寸索引" Click="ClearIndexesClick"/>
+                            </ContextMenu>
+                        </Button.ContextMenu>
+                    </Button>
+                </StackPanel>
+                <TextBlock x:Name="ArchiveTitle" Grid.Column="1" VerticalAlignment="Center" Margin="20,0"
+                           TextTrimming="CharacterEllipsis" Foreground="{StaticResource MutedBrush}"/>
+                <StackPanel x:Name="NavigationTools" Grid.Column="2" Orientation="Horizontal"
+                            VerticalAlignment="Center" Visibility="Collapsed">
+                    <TextBox x:Name="PageNumber" Width="60" Height="32" MaxLength="9" IsEnabled="False"
+                             AutomationProperties.Name="图片序号" HorizontalContentAlignment="Center" KeyDown="JumpKeyDown"
+                             ToolTip="输入图片序号后按 Enter"/>
+                    <Button x:Name="JumpButton" Content="跳转" Margin="7,0,0,0" Height="32" IsEnabled="False"
+                            Style="{StaticResource ToolbarButton}" Click="JumpClick"/>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <StackPanel Grid.Row="1">
+            <ProgressBar x:Name="OpenProgress" Visibility="Collapsed" Height="3" IsIndeterminate="True"
+                         BorderThickness="0" Foreground="{StaticResource AccentBrush}" Background="{StaticResource PanelBrush}"/>
+            <Border x:Name="MessageBanner" Background="#282138" Visibility="Collapsed" Padding="20,8">
+                <DockPanel>
+                    <Button DockPanel.Dock="Right" Content="关闭" Style="{StaticResource ToolbarButton}"
+                            Margin="12,0,0,0" Padding="8,3" Click="DismissMessageClick"/>
+                    <TextBlock x:Name="MessageText" VerticalAlignment="Center" TextWrapping="Wrap"/>
+                </DockPanel>
+            </Border>
+        </StackPanel>
+
+        <Grid Grid.Row="2">
+            <views:VirtualizedImageViewport x:Name="Viewport"/>
+            <StackPanel x:Name="EmptyState" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="20">
+                <Border Width="68" Height="68" CornerRadius="16" Background="#1E1A30" BorderBrush="#3A305A"
+                        BorderThickness="1" HorizontalAlignment="Center">
+                    <Viewbox Width="33" Height="33">
+                        <Path Stroke="{StaticResource AccentBrush}" StrokeThickness="1.5" StrokeLineJoin="Round"
+                              StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                              Data="M 3,8 L 9,8 L 11,10 L 22,10 L 22,22 L 3,22 Z M 3,8 L 3,5 L 21,5 L 21,10 M 12,10 L 12,17 M 10,16 L 12,18 L 14,16"/>
+                    </Viewbox>
+                </Border>
+                <TextBlock x:Name="EmptyHeading" Text="打开图片压缩包" HorizontalAlignment="Center"
+                           FontSize="27" FontWeight="SemiBold" Margin="0,20,0,0"/>
+                <TextBlock x:Name="EmptyDescription" Text="将 ZIP 或 RAR 拖到窗口，或选择一个文件。"
+                           HorizontalAlignment="Center" Foreground="{StaticResource MutedBrush}" Margin="0,9,0,0"/>
+                <Button Content="选择压缩包…" Command="ApplicationCommands.Open"
+                        Style="{StaticResource PrimaryButton}" Padding="19,9" Margin="0,22,0,0"
+                        HorizontalAlignment="Center"/>
+                <TextBlock Text="Ctrl + O" FontSize="11" Foreground="{StaticResource MutedBrush}"
+                           HorizontalAlignment="Center" Margin="0,11,0,0"/>
+            </StackPanel>
+        </Grid>
+
+        <Border Grid.Row="3" Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrush}"
+                BorderThickness="0,1,0,0">
+            <DockPanel Margin="20,0">
+                <TextBlock DockPanel.Dock="Right" x:Name="CacheStatus" Text="图片缓存  0 MiB"
+                           Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" FontSize="12"/>
+                <TextBlock DockPanel.Dock="Left" x:Name="PositionStatus" Text="0 / 0"
+                           FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,18,0"/>
+                <TextBlock x:Name="LoadingStatus" Text="就绪" VerticalAlignment="Center"
+                           TextTrimming="CharacterEllipsis" Foreground="{StaticResource MutedBrush}" FontSize="12"/>
+            </DockPanel>
+        </Border>
+    </Grid>
+</Window>

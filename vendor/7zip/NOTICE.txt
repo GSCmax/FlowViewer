@@ -1,0 +1,7 @@
+FlowViewer loads the unmodified x64 7z.dll (7-Zip 26.03) as a replaceable library. It uses the RAR code for extraction only.
+
+7-Zip is copyright Igor Pavlov. Its license, the LGPL 2.1 text, the applicable BSD notices and the unRAR restriction accompany this binary.
+
+Binary origin: https://www.nuget.org/packages/SharpSevenZip/2.0.130 (build/x64/7z.dll)
+Corresponding source: https://github.com/ip7z/7zip/tree/26.03
+SHA-256: 65E4C1F855F9EF6E8F0F5DF8E3F27D9EB5F07311408639DA0A1CA0B8F4871B0D
